@@ -672,7 +672,11 @@ const suggestionSchema = z.object({
     relevantLinesStart: z.number().optional(),
     relevantLinesEnd: z.number().optional(),
     severity: z.enum(['critical', 'high', 'medium', 'low']).optional(), // V2 compat
-    confidence: z.number().min(1).max(10).optional(), // 1-10: how confident the agent is in this finding
+    // 1-10: how confident the agent is in this finding. min/max intentionally
+    // NOT set — Anthropic strict tool use rejects `minimum`/`maximum` on number
+    // types ("For 'number' type, properties maximum, minimum are not supported").
+    // The range is conveyed to the model via the prompt instead.
+    confidence: z.number().optional(),
     ruleUuid: z.string().optional(), // Kody Rules: UUID of the violated rule
 });
 
@@ -710,10 +714,15 @@ const DONE_TOOL_NAME = 'submitResult' as const;
  *   requires every schema property to be listed in `required`. Our findings
  *   schema has optional props, so strict mode makes the provider reject the
  *   tool up front with "Invalid schema for function 'submitResult'".
- * - Anthropic: tool_use API doesn't enforce strict schemas; the flag is
- *   effectively ignored either way.
+ * - Anthropic: `true` activates native strict tool use (grammar-constrained
+ *   sampling) — but ONLY when the installed @ai-sdk/anthropic recognizes the
+ *   model id (>= 3.0.91 for claude-sonnet-5). For an unrecognized id the SDK's
+ *   supportsStrictTools capability is false and it silently drops the flag with
+ *   a warning, so passing `true` is safe. Anthropic strict PERMITS optional
+ *   properties (unlike OpenAI), but rejects `minimum`/`maximum` on numbers —
+ *   see the `confidence` field above.
  *
- * Callers should pass `strict: true` only when the target model is Gemini.
+ * Callers should pass `strict: true` for Gemini and Anthropic models.
  */
 function createDoneTool<T extends z.ZodType>(
     description: string,
@@ -748,12 +757,24 @@ function isGeminiModel(model: unknown): boolean {
 }
 
 /**
+ * Return true for Anthropic Claude models, so callers can enable strict tool
+ * use. Detection is on the model id (not the provider) so Claude served via a
+ * proxy is still recognized. Safe to enable broadly: @ai-sdk/anthropic only
+ * forwards `strict` when it recognizes the model id (supportsStrictTools), so
+ * an unrecognized model just ignores the flag instead of hard-failing.
+ */
+function isAnthropicModel(model: unknown): boolean {
+    const modelId = (model as any)?.modelId;
+    return typeof modelId === 'string' && /claude|anthropic/i.test(modelId);
+}
+
+/**
  * Pre-build the done-tools for a given model. Cheap to call; the returned
  * object is a plain `{ findings, verification }` whose `strict` matches the
  * provider's expectations.
  */
 function buildDoneTools(model: unknown) {
-    const strict = isGeminiModel(model);
+    const strict = isGeminiModel(model) || isAnthropicModel(model);
     return {
         findings: createDoneTool(
             FINDINGS_TOOL_DESCRIPTION,
