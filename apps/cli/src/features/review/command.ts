@@ -4,6 +4,7 @@ import chalk from 'chalk';
 import fs from 'fs/promises';
 import { gitService } from '../../services/git.service.js';
 import { reviewService } from '../../services/review.service.js';
+import { hermesCodexReviewService } from '../../services/hermes-codex-review.service.js';
 import { authService } from '../../services/auth.service.js';
 import { contextService } from '../../services/context.service.js';
 import { interactiveUI } from '../../ui/interactive.js';
@@ -61,6 +62,7 @@ type ReviewCommandOptions = {
     failOn?: string;
     fields?: string;
     githubPat?: string;
+    hermesCodex?: boolean;
     hunk?: boolean;
 };
 
@@ -133,6 +135,10 @@ Examples:
             'GitHub Personal Access Token (read:repo). Trial users only — needed to clone private repos. Can also be set via KODUS_GITHUB_PAT env var. Held in memory only, never persisted.',
         )
         .option(
+            '--hermes-codex',
+            'Run review locally through Hermes internal openai-codex instead of Kodus cloud/self-hosted API. Also enabled by KODUS_REVIEW_PROVIDER=hermes-codex.',
+        )
+        .option(
             '--no-hunk',
             'Skip the hunk TUI viewer and use the legacy interactive list (interactive sessions only)',
         )
@@ -151,6 +157,7 @@ async function reviewAction(
     const ctx = createCommandContext('review', globalOpts);
     const spinner = ora();
     const fields = parseFieldList(options.fields);
+    let result: ReviewResult | TrialReviewResult;
 
     try {
         validateReviewOptions(options);
@@ -165,21 +172,16 @@ async function reviewAction(
             globalOpts.format = 'prompt';
         }
 
-        if (!globalOpts.quiet && !ctx.isAgent) {
-            spinner.start(chalk.cyan('Checking authentication...'));
-        }
+        const useHermesCodex =
+            options.hermesCodex === true ||
+            process.env.KODUS_REVIEW_PROVIDER === 'hermes-codex';
 
-        const isAuthenticated = await authService.isAuthenticated();
-
-        let result: ReviewResult | TrialReviewResult;
-
-        if (isAuthenticated) {
+        if (useHermesCodex) {
             if (!globalOpts.quiet && !ctx.isAgent) {
-                spinner.text = chalk.cyan('Getting file changes...');
+                spinner.start(chalk.cyan('Getting file changes...'));
             }
 
             let diff = await getDiff(files, options, globalOpts.verbose);
-
             if (!diff) {
                 await handleNoChanges(
                     ctx,
@@ -196,12 +198,6 @@ async function reviewAction(
                 spinner.text = chalk.cyan('Reading project context...');
             }
 
-            if (globalOpts.verbose) {
-                cliDebug(
-                    chalk.dim('[verbose] Reading project context files...'),
-                );
-            }
-
             diff = await contextService.enrichDiffWithContext(
                 diff,
                 options.context,
@@ -209,138 +205,204 @@ async function reviewAction(
             );
 
             if (!globalOpts.quiet && !ctx.isAgent) {
-                spinner.text = chalk.cyan('Analyzing code...');
-            }
-
-            if (globalOpts.verbose) {
-                reviewService.setVerbose(true);
-            }
-
-            try {
-                result = await reviewService.analyze(
-                    diff,
-                    options.rulesOnly,
-                    options.fast,
-                    {
-                        files: files.length > 0 ? files : undefined,
-                        staged: options.staged,
-                        commit: options.commit,
-                        branch: options.branch,
-                        focus: options.focus,
-                        quiet: globalOpts.quiet,
-                        onProgress: (status) => {
-                            if (globalOpts.quiet || ctx.isAgent) {return;}
-                            if (status === 'PENDING') {
-                                spinner.text = chalk.cyan(
-                                    'Queued for review...',
-                                );
-                            } else if (status === 'PROCESSING') {
-                                spinner.text = chalk.cyan('Analyzing code...');
-                            }
-                        },
-                    },
+                spinner.text = chalk.cyan(
+                    'Analyzing code with Hermes internal Codex...',
                 );
-                const modeLabel = options.fast ? ' (fast mode)' : '';
-                if (!globalOpts.quiet && !ctx.isAgent) {
-                    spinner.succeed(
-                        chalk.green(`Review complete!${modeLabel}`),
-                    );
-                }
-            } catch (error) {
-                // If the configured credentials are invalid (revoked team key,
-                // expired session) fall back to trial mode so a single broken
-                // setup doesn't block a one-off review. We only fall back on
-                // 401 — other errors (rate limit, server error, network)
-                // bubble up unchanged.
-                if (!(error instanceof ApiError) || error.statusCode !== 401) {
-                    throw error;
-                }
+            }
 
-                if (!globalOpts.quiet && !ctx.isAgent) {
-                    spinner.warn(
-                        chalk.yellow(
-                            'Authenticated review failed (invalid or revoked credentials). Falling back to trial mode...',
-                        ),
-                    );
-                }
+            result = await hermesCodexReviewService.analyze(diff, {
+                rulesOnly: options.rulesOnly,
+                fast: options.fast,
+                focus: options.focus,
+            });
 
-                const fallbackResult = await runTrialFallback({
-                    diff,
-                    spinner,
-                    ctx,
-                    globalOpts,
-                    githubPat: resolveTrialGithubPat(options),
-                });
-
-                if (!fallbackResult) {
-                    return;
-                }
-
-                result = fallbackResult;
+            if (!globalOpts.quiet && !ctx.isAgent) {
+                spinner.succeed(
+                    chalk.green('Review complete! (Hermes Codex local mode)'),
+                );
             }
         } else {
             if (!globalOpts.quiet && !ctx.isAgent) {
-                spinner.text = chalk.cyan('Running in trial mode...');
+                spinner.start(chalk.cyan('Checking authentication...'));
             }
 
-            const trialStatus = await checkTrialStatus();
+            const isAuthenticated = await authService.isAuthenticated();
 
-            if (trialStatus.isLimited) {
-                spinner.stop();
-                showTrialLimitPrompt(trialStatus);
-                return;
-            }
+            if (isAuthenticated) {
+                if (!globalOpts.quiet && !ctx.isAgent) {
+                    spinner.text = chalk.cyan('Getting file changes...');
+                }
 
-            if (!globalOpts.quiet && !ctx.isAgent) {
-                spinner.text = chalk.cyan('Getting file changes...');
-            }
+                let diff = await getDiff(files, options, globalOpts.verbose);
 
-            let diff = await getDiff(files, options, globalOpts.verbose);
+                if (!diff) {
+                    await handleNoChanges(
+                        ctx,
+                        spinner,
+                        files,
+                        options,
+                        globalOpts.verbose,
+                        globalOpts.quiet,
+                    );
+                    return;
+                }
 
-            if (!diff) {
-                await handleNoChanges(
-                    ctx,
-                    spinner,
-                    files,
-                    options,
+                if (!globalOpts.quiet && !ctx.isAgent) {
+                    spinner.text = chalk.cyan('Reading project context...');
+                }
+
+                if (globalOpts.verbose) {
+                    cliDebug(
+                        chalk.dim('[verbose] Reading project context files...'),
+                    );
+                }
+
+                diff = await contextService.enrichDiffWithContext(
+                    diff,
+                    options.context,
                     globalOpts.verbose,
-                    globalOpts.quiet,
                 );
-                return;
-            }
 
-            if (!globalOpts.quiet && !ctx.isAgent) {
-                spinner.text = chalk.cyan('Reading project context...');
-            }
+                if (!globalOpts.quiet && !ctx.isAgent) {
+                    spinner.text = chalk.cyan('Analyzing code...');
+                }
 
-            if (globalOpts.verbose) {
-                cliDebug(
-                    chalk.dim('[verbose] Reading project context files...'),
+                if (globalOpts.verbose) {
+                    reviewService.setVerbose(true);
+                }
+
+                try {
+                    result = await reviewService.analyze(
+                        diff,
+                        options.rulesOnly,
+                        options.fast,
+                        {
+                            files: files.length > 0 ? files : undefined,
+                            staged: options.staged,
+                            commit: options.commit,
+                            branch: options.branch,
+                            focus: options.focus,
+                            quiet: globalOpts.quiet,
+                            onProgress: (status) => {
+                                if (globalOpts.quiet || ctx.isAgent) {
+                                    return;
+                                }
+                                if (status === 'PENDING') {
+                                    spinner.text = chalk.cyan(
+                                        'Queued for review...',
+                                    );
+                                } else if (status === 'PROCESSING') {
+                                    spinner.text =
+                                        chalk.cyan('Analyzing code...');
+                                }
+                            },
+                        },
+                    );
+                    const modeLabel = options.fast ? ' (fast mode)' : '';
+                    if (!globalOpts.quiet && !ctx.isAgent) {
+                        spinner.succeed(
+                            chalk.green(`Review complete!${modeLabel}`),
+                        );
+                    }
+                } catch (error) {
+                    // If the configured credentials are invalid (revoked team key,
+                    // expired session) fall back to trial mode so a single broken
+                    // setup doesn't block a one-off review. We only fall back on
+                    // 401 — other errors (rate limit, server error, network)
+                    // bubble up unchanged.
+                    if (
+                        !(error instanceof ApiError) ||
+                        error.statusCode !== 401
+                    ) {
+                        throw error;
+                    }
+
+                    if (!globalOpts.quiet && !ctx.isAgent) {
+                        spinner.warn(
+                            chalk.yellow(
+                                'Authenticated review failed (invalid or revoked credentials). Falling back to trial mode...',
+                            ),
+                        );
+                    }
+
+                    const fallbackResult = await runTrialFallback({
+                        diff,
+                        spinner,
+                        ctx,
+                        globalOpts,
+                        githubPat: resolveTrialGithubPat(options),
+                    });
+
+                    if (!fallbackResult) {
+                        return;
+                    }
+
+                    result = fallbackResult;
+                }
+            } else {
+                if (!globalOpts.quiet && !ctx.isAgent) {
+                    spinner.text = chalk.cyan('Running in trial mode...');
+                }
+
+                const trialStatus = await checkTrialStatus();
+
+                if (trialStatus.isLimited) {
+                    spinner.stop();
+                    showTrialLimitPrompt(trialStatus);
+                    return;
+                }
+
+                if (!globalOpts.quiet && !ctx.isAgent) {
+                    spinner.text = chalk.cyan('Getting file changes...');
+                }
+
+                let diff = await getDiff(files, options, globalOpts.verbose);
+
+                if (!diff) {
+                    await handleNoChanges(
+                        ctx,
+                        spinner,
+                        files,
+                        options,
+                        globalOpts.verbose,
+                        globalOpts.quiet,
+                    );
+                    return;
+                }
+
+                if (!globalOpts.quiet && !ctx.isAgent) {
+                    spinner.text = chalk.cyan('Reading project context...');
+                }
+
+                if (globalOpts.verbose) {
+                    cliDebug(
+                        chalk.dim('[verbose] Reading project context files...'),
+                    );
+                }
+
+                diff = await contextService.enrichDiffWithContext(
+                    diff,
+                    options.context,
+                    globalOpts.verbose,
                 );
-            }
 
-            diff = await contextService.enrichDiffWithContext(
-                diff,
-                options.context,
-                globalOpts.verbose,
-            );
+                if (!globalOpts.quiet && !ctx.isAgent) {
+                    spinner.text = chalk.cyan('Analyzing code (trial mode)...');
+                }
 
-            if (!globalOpts.quiet && !ctx.isAgent) {
-                spinner.text = chalk.cyan('Analyzing code (trial mode)...');
-            }
+                if (globalOpts.verbose) {
+                    reviewService.setVerbose(true);
+                }
 
-            if (globalOpts.verbose) {
-                reviewService.setVerbose(true);
-            }
-
-            const trialResult = await reviewService.trialAnalyze(diff, {
-                githubPat: resolveTrialGithubPat(options),
-            });
-            result = trialResult;
-            if (!globalOpts.quiet && !ctx.isAgent) {
-                spinner.succeed(
-                    chalk.green(formatTrialCompletionMessage(trialResult)),
-                );
+                const trialResult = await reviewService.trialAnalyze(diff, {
+                    githubPat: resolveTrialGithubPat(options),
+                });
+                result = trialResult;
+                if (!globalOpts.quiet && !ctx.isAgent) {
+                    spinner.succeed(
+                        chalk.green(formatTrialCompletionMessage(trialResult)),
+                    );
+                }
             }
         }
 
